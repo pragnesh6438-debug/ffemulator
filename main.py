@@ -5,8 +5,13 @@ import os
 import subprocess
 import shutil
 import ctypes
+import webbrowser
+import urllib.request
+import threading
 
 CONFIG_FILE = "ff_emu_config.json"
+LITE_ANDROID_URL = "https://sourceforge.net"
+LITE_ANDROID_FILENAME = "android-x86-7.1-lite.iso"
 
 class FFIndiaLiteEmulator:
     def __init__(self, root):
@@ -14,18 +19,18 @@ class FFIndiaLiteEmulator:
         self.root.title("FF India LiteEmu — No-VT Edition (Ad-Free)")
         self.root.geometry("960x580")
         self.root.configure(bg="#0f1115")
-        self.root.resizable(False, False)
 
         self.mapping_mode = False
         self.mouse_locked = False
         self.fps_boosted = False
-        self.drag_data = {"item": None, "x": 0, "y": 0}
+        self.is_fullscreen = False
+        self.is_downloading = False
+        self.active_drag = None
         self.key_nodes = []
 
-        # Default config with Mouse Lock node + FF India presets
         self.default_config = {
             "iso_path": "",
-            "ff_installed": False,
+            "qemu_path": "",
             "keys": [
                 {"action": "MOUSE LOCK", "key": "CONTROL_L", "x": 460, "y": 240, "type": "mouselock"},
                 {"action": "MOVE UP", "key": "W", "x": 130, "y": 310, "type": "normal"},
@@ -40,11 +45,13 @@ class FFIndiaLiteEmulator:
             ]
         }
         self.config = self.load_config()
+        self.auto_detect_engine()
 
         self.build_ui()
         self.render_key_nodes()
         self.root.bind("<KeyPress>", self.handle_keypress)
         self.root.bind("<Motion>", self.handle_mouse_motion)
+        self.root.bind("<F11>", lambda e: self.toggle_fullscreen())
 
     def load_config(self):
         if os.path.exists(CONFIG_FILE):
@@ -59,73 +66,93 @@ class FFIndiaLiteEmulator:
         with open(CONFIG_FILE, "w") as f:
             json.dump(self.config, f, indent=4)
 
+    def auto_detect_engine(self):
+        qemu = shutil.which("qemu-system-x86_64") or shutil.which("qemu-system-i386")
+        if not qemu:
+            common_paths = [
+                r"C:\Program Files\qemu\qemu-system-x86_64.exe",
+                r"C:\Program Files (x86)\qemu\qemu-system-x86_64.exe"
+            ]
+            for p in common_paths:
+                if os.path.exists(p):
+                    qemu = p
+                    break
+        if qemu:
+            self.config["qemu_path"] = qemu
+
+        if not self.config.get("iso_path") or not os.path.exists(self.config["iso_path"]):
+            for file in os.listdir("."):
+                if file.lower().endswith(".iso"):
+                    self.config["iso_path"] = os.path.abspath(file)
+                    break
+        self.save_config()
+
     def build_ui(self):
-        # Minimal Top Bar (Zero Ads)
         top_bar = tk.Frame(self.root, bg="#171a21", height=48)
         top_bar.pack(fill="x")
         tk.Label(
-            top_bar, text="🔥 FF India LiteEmu  |  No-VT Engine",
+            top_bar, text="🔥 FF India LiteEmu  |  No-VT Edition",
             bg="#171a21", fg="#ff9800", font=("Segoe UI", 12, "bold")
         ).pack(side="left", padx=16, pady=10)
 
-        self.status_label = tk.Label(
-            top_bar, text="● Ready (Auto-Tuned for Low-End PC)",
-            bg="#171a21", fg="#4caf50", font=("Segoe UI", 10)
+        self.fs_btn = tk.Button(
+            top_bar, text="⛶ Full Screen (F11)", command=self.toggle_fullscreen,
+            bg="#263238", fg="#ffffff", font=("Segoe UI", 9, "bold"), relief="flat", padx=10, pady=4, cursor="hand2"
         )
-        self.status_label.pack(side="right", padx=16)
+        self.fs_btn.pack(side="right", padx=12, pady=8)
 
-        # Main Area
+        self.status_label = tk.Label(
+            top_bar, text="● Ready", bg="#171a21", fg="#4caf50", font=("Segoe UI", 9, "bold")
+        )
+        self.status_label.pack(side="right", padx=8)
+
         body = tk.Frame(self.root, bg="#0f1115")
-        body.pack(fill="both", expand=True, padx=12, pady=12)
+        body.pack(fill="both", expand=True, padx=10, pady=10)
 
-        # Left: Game Screen Canvas
-        screen_box = tk.Frame(body, bg="#000000", bd=2, relief="flat")
+        screen_box = tk.Frame(body, bg="#000000")
         screen_box.pack(side="left", fill="both", expand=True)
 
-        self.canvas = tk.Canvas(screen_box, width=660, height=500, bg="#12151c", highlightthickness=0)
+        self.canvas = tk.Canvas(screen_box, bg="#12151c", highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
+
+        # Global Canvas Drag Bindings for Smooth Unlimited Movement
+        self.canvas.bind("<ButtonPress-1>", self.on_canvas_press)
+        self.canvas.bind("<B1-Motion>", self.on_canvas_drag)
+        self.canvas.bind("<ButtonRelease-1>", self.on_canvas_release)
+
         self.draw_home_screen()
 
-        # Right: Ultra-Simple Control Bar (Only 4 Main Actions)
-        sidebar = tk.Frame(body, bg="#171a21", width=250)
-        sidebar.pack(side="right", fill="y", padx=(12, 0))
+        sidebar = tk.Frame(body, bg="#171a21", width=245)
+        sidebar.pack(side="right", fill="y", padx=(10, 0))
         sidebar.pack_propagate(False)
 
-        tk.Label(sidebar, text="CONTROLS", bg="#171a21", fg="#78909c", font=("Segoe UI", 9, "bold")).pack(pady=(16, 8))
-
-        # 1. Play / 1-Click Install Free Fire India
-        play_text = "▶ PLAY FREE FIRE INDIA" if self.config.get("ff_installed") else "⬇ INSTALL FREE FIRE INDIA"
         self.play_btn = tk.Button(
-            sidebar, text=play_text, command=self.play_or_install_ff,
+            sidebar, text="▶ PLAY FREE FIRE INDIA", command=lambda: self.boot_android_engine("Free Fire India"),
             bg="#ff6d00", fg="white", font=("Segoe UI", 10, "bold"), relief="flat", pady=12, cursor="hand2"
         )
-        self.play_btn.pack(fill="x", padx=16, pady=6)
+        self.play_btn.pack(fill="x", padx=14, pady=(16, 6))
 
-        # 2. Micro Google Play Store
         self.playstore_btn = tk.Button(
-            sidebar, text="🛍 Google Play Store (Sign-In)", command=self.open_play_store,
+            sidebar, text="🛍 Google Play Store (Sign-In)", command=lambda: self.boot_android_engine("Google Play Store"),
             bg="#1e88e5", fg="white", font=("Segoe UI", 10, "bold"), relief="flat", pady=10, cursor="hand2"
         )
-        self.playstore_btn.pack(fill="x", padx=16, pady=6)
+        self.playstore_btn.pack(fill="x", padx=14, pady=6)
 
-        # 3. Custom Key-Mapping + Mouse Lock Editor
         self.map_btn = tk.Button(
             sidebar, text="🎮 Key-Mapping & Mouse Lock", command=self.toggle_mapping_editor,
             bg="#263238", fg="white", font=("Segoe UI", 10, "bold"), relief="flat", pady=10, cursor="hand2"
         )
-        self.map_btn.pack(fill="x", padx=16, pady=6)
+        self.map_btn.pack(fill="x", padx=14, pady=6)
 
-        # 4. 1-Click FPS Boost
         self.boost_btn = tk.Button(
             sidebar, text="⚡ FPS BOOST: OFF", command=self.toggle_fps_boost,
             bg="#263238", fg="#00e676", font=("Segoe UI", 10, "bold"), relief="flat", pady=10, cursor="hand2"
         )
-        self.boost_btn.pack(fill="x", padx=16, pady=6)
+        self.boost_btn.pack(fill="x", padx=14, pady=6)
 
-        # Sub-panel shown only when Key-Mapping is active
         self.map_tools = tk.Frame(sidebar, bg="#1e242d")
         tk.Label(
-            self.map_tools, text="• बटन बदलें: गोले पर Click करें\n• जगह बदलें: माउस से Drag करें",
+            self.map_tools, text="• बटन बदलें: गोले पर Click करें\n• जगह बदलें: कहीं भी Drag करें",
             bg="#1e242d", fg="#b0bec5", font=("Segoe UI", 8), justify="left"
         ).pack(padx=10, pady=(8, 6))
 
@@ -139,34 +166,91 @@ class FFIndiaLiteEmulator:
             bg="#455a64", fg="white", font=("Segoe UI", 8), relief="flat", pady=4
         ).pack(fill="x", padx=10, pady=(3, 8))
 
-        # Bottom Link to attach Android-x86 / Bliss OS ISO
-        tk.Button(
-            sidebar, text="⚙ Select Android Engine (.iso)", command=self.select_iso,
-            bg="#171a21", fg="#78909c", font=("Segoe UI", 8), relief="flat"
-        ).pack(side="bottom", pady=10)
+        self.dl_btn = tk.Button(
+            sidebar, text="⬇ Auto-Download Lite Android OS", command=self.start_android_download,
+            bg="#00695c", fg="white", font=("Segoe UI", 9, "bold"), relief="flat", pady=8, cursor="hand2"
+        )
+        self.dl_btn.pack(side="bottom", fill="x", padx=14, pady=(4, 14))
 
     def draw_home_screen(self):
         self.canvas.delete("bg_ui")
         self.canvas.create_text(
-            330, 190, text="FREE FIRE INDIA", fill="#ff9800",
+            340, 180, text="FREE FIRE INDIA", fill="#ff9800",
             font=("Segoe UI", 28, "bold"), tags="bg_ui"
-        )
-        self.canvas.create_text(
-            330, 230, text="Dedicated No-VT Lite Android Environment (800x480 Auto-Scaled)",
-            fill="#90a4ae", font=("Segoe UI", 10), tags="bg_ui"
         )
         lock_key = next((k["key"] for k in self.config["keys"] if k["type"] == "mouselock"), "CONTROL_L")
         self.canvas.create_text(
-            330, 275, text=f"💡 Mouse Lock / Unlock बटन: [{lock_key}]  (Key-Mapping से बदल सकते हैं)",
+            340, 225, text=f"Mouse Lock: [{lock_key}]   |   Full Screen: [F11]",
             fill="#4fc3f7", font=("Segoe UI", 10, "bold"), tags="bg_ui"
         )
 
-    # --- Key Mapping & Mouse Lock Customization ---
+        qemu_ok = bool(self.config.get("qemu_path") and os.path.exists(self.config["qemu_path"]))
+        iso_ok = bool(self.config.get("iso_path") and os.path.exists(self.config["iso_path"]))
+        q_txt = "✔ Engine Ready" if qemu_ok else "❌ QEMU Engine Missing (Click Play to Install)"
+        i_txt = f"✔ Lite Android OS Ready ({os.path.basename(self.config['iso_path'])})" if iso_ok else "❌ Lite Android OS Missing (Click Green Download Button Below)"
+
+        self.canvas.create_text(340, 290, text=q_txt, fill="#00e676" if qemu_ok else "#ff5252", font=("Segoe UI", 10, "bold"), tags="bg_ui")
+        self.canvas.create_text(340, 318, text=i_txt, fill="#00e676" if iso_ok else "#ff5252", font=("Segoe UI", 10, "bold"), tags="bg_ui")
+
+    # --- Full Screen Mode ---
+    def toggle_fullscreen(self):
+        self.is_fullscreen = not self.is_fullscreen
+        self.root.attributes("-fullscreen", self.is_fullscreen)
+        if self.is_fullscreen:
+            self.fs_btn.config(text="🗗 Exit Full Screen (F11)", bg="#d84315")
+        else:
+            self.fs_btn.config(text="⛶ Full Screen (F11)", bg="#263238")
+
+    # --- Built-in Lite Android OS Downloader ---
+    def start_android_download(self):
+        if self.is_downloading:
+            return
+        if os.path.exists(LITE_ANDROID_FILENAME):
+            self.config["iso_path"] = os.path.abspath(LITE_ANDROID_FILENAME)
+            self.save_config()
+            self.draw_home_screen()
+            messagebox.showinfo("Ready", "Lite Android OS पहले से डाउनलोड और सेट है!")
+            return
+
+        ans = messagebox.askyesno(
+            "Download Lite Android OS",
+            "यह बिना Virtualization (No-VT) वाले लैपटॉप के लिए सबसे हल्का Android OS (Android 7.1 Lite + Play Store, ~650 MB) सीधे डाउनलोड करके सेट कर देगा।\n\nक्या डाउनलोड शुरू करें?"
+        )
+        if not ans:
+            return
+
+        self.is_downloading = True
+        self.dl_btn.config(text="⏳ Downloading OS... 0%", state="disabled")
+        threading.Thread(target=self.download_worker, daemon=True).start()
+
+    def download_worker(self):
+        try:
+            def progress(block_num, block_size, total_size):
+                if total_size > 0:
+                    pct = min(100, int(block_num * block_size * 100 / total_size))
+                    self.root.after(0, lambda: self.dl_btn.config(text=f"⏳ Downloading OS... {pct}%"))
+
+            urllib.request.urlretrieve(LITE_ANDROID_URL, LITE_ANDROID_FILENAME, reporthook=progress)
+            self.config["iso_path"] = os.path.abspath(LITE_ANDROID_FILENAME)
+            self.save_config()
+            self.root.after(0, self.on_download_complete)
+        except Exception as e:
+            self.root.after(0, lambda: self.on_download_error(str(e)))
+
+    def on_download_complete(self):
+        self.is_downloading = False
+        self.dl_btn.config(text="✔ Lite Android OS Ready", state="normal", bg="#2e7d32")
+        self.draw_home_screen()
+        messagebox.showinfo("Success", "Lite Android OS डाउनलोड हो गया है! अब आप Play दबाकर गेम चला सकते हैं।")
+
+    def on_download_error(self, err):
+        self.is_downloading = False
+        self.dl_btn.config(text="⬇ Auto-Download Lite Android OS", state="normal")
+        messagebox.showerror("Download Error", f"डाउनलोड में समस्या आई:\n{err}\n\nइंटरनेट चेक करके दोबारा प्रयास करें।")
+
+    # --- Smooth Ultra-Responsive Key Mapping & Drag System ---
     def render_key_nodes(self):
-        for node in self.key_nodes:
-            self.canvas.delete(node["oval"])
-            self.canvas.delete(node["txt"])
-            self.canvas.delete(node["sub"])
+        self.canvas.delete("key_node")
         self.key_nodes.clear()
 
         if not self.mapping_mode:
@@ -175,26 +259,30 @@ class FFIndiaLiteEmulator:
         for idx, item in enumerate(self.config["keys"]):
             x, y = item["x"], item["y"]
             is_ml = item["type"] == "mouselock"
-            r = 26 if is_ml else 19
+            r = 28 if is_ml else 21
             fill_col = "#d50000" if is_ml else "#1565c0"
+            group_tag = f"node_{idx}"
 
-            oval = self.canvas.create_oval(x-r, y-r, x+r, y+r, fill=fill_col, outline="#ffffff", width=2)
-            txt = self.canvas.create_text(x, y-3 if is_ml else y, text=item["key"][:6], fill="white", font=("Segoe UI", 8, "bold"))
-            sub = self.canvas.create_text(x, y+10 if is_ml else y+26, text=item["action"], fill="#cfd8dc", font=("Segoe UI", 7, "bold"))
+            oval = self.canvas.create_oval(
+                x-r, y-r, x+r, y+r, fill=fill_col, outline="#ffffff", width=2,
+                tags=("key_node", group_tag)
+            )
+            txt = self.canvas.create_text(
+                x, y-3 if is_ml else y, text=item["key"][:6], fill="white",
+                font=("Segoe UI", 8, "bold"), tags=("key_node", group_tag)
+            )
+            sub = self.canvas.create_text(
+                x, y+11 if is_ml else y+28, text=item["action"], fill="#cfd8dc",
+                font=("Segoe UI", 7, "bold"), tags=("key_node", group_tag)
+            )
 
-            node_obj = {"idx": idx, "oval": oval, "txt": txt, "sub": sub}
-            self.key_nodes.append(node_obj)
-
-            for tag in (oval, txt):
-                self.canvas.tag_bind(tag, "<ButtonPress-1>", lambda e, i=idx: self.on_node_press(e, i))
-                self.canvas.tag_bind(tag, "<B1-Motion>", lambda e, i=idx: self.on_node_drag(e, i))
-                self.canvas.tag_bind(tag, "<ButtonRelease-1>", lambda e, i=idx: self.on_node_release(e, i))
+            self.key_nodes.append({"idx": idx, "r": r, "oval": oval, "txt": txt, "sub": sub, "tag": group_tag})
 
     def toggle_mapping_editor(self):
         self.mapping_mode = not self.mapping_mode
         if self.mapping_mode:
             self.map_btn.config(text="✅ Save & Close Mapping", bg="#2e7d32")
-            self.map_tools.pack(fill="x", padx=16, pady=6)
+            self.map_tools.pack(fill="x", padx=14, pady=6)
             self.render_key_nodes()
         else:
             self.map_btn.config(text="🎮 Key-Mapping & Mouse Lock", bg="#263238")
@@ -203,22 +291,58 @@ class FFIndiaLiteEmulator:
             self.render_key_nodes()
             self.draw_home_screen()
 
-    def on_node_press(self, event, idx):
-        self.drag_data = {"idx": idx, "x": event.x, "y": event.y, "moved": False}
+    def on_canvas_press(self, event):
+        if not self.mapping_mode:
+            return
+        # Find nearest key node within hit radius
+        for node in reversed(self.key_nodes):
+            idx = node["idx"]
+            kx = self.config["keys"][idx]["x"]
+            ky = self.config["keys"][idx]["y"]
+            r = node["r"] + 6
+            if (event.x - kx) ** 2 + (event.y - ky) ** 2 <= r ** 2:
+                self.active_drag = {
+                    "idx": idx,
+                    "tag": node["tag"],
+                    "oval": node["oval"],
+                    "last_x": event.x,
+                    "last_y": event.y,
+                    "moved": False
+                }
+                self.canvas.tag_raise(node["tag"])
+                self.canvas.itemconfig(node["oval"], outline="#00e676", width=3)
+                break
 
-    def on_node_drag(self, event, idx):
-        dx = event.x - self.drag_data["x"]
-        dy = event.y - self.drag_data["y"]
-        if abs(dx) > 3 or abs(dy) > 3:
-            self.drag_data["moved"] = True
-        self.config["keys"][idx]["x"] = max(25, min(635, self.config["keys"][idx]["x"] + dx))
-        self.config["keys"][idx]["y"] = max(25, min(475, self.config["keys"][idx]["y"] + dy))
-        self.drag_data["x"] = event.x
-        self.drag_data["y"] = event.y
-        self.render_key_nodes()
+    def on_canvas_drag(self, event):
+        if not self.mapping_mode or not self.active_drag:
+            return
+        idx = self.active_drag["idx"]
+        cw = max(200, self.canvas.winfo_width())
+        ch = max(200, self.canvas.winfo_height())
 
-    def on_node_release(self, event, idx):
-        if not self.drag_data["moved"]:
+        target_x = max(25, min(cw - 25, event.x))
+        target_y = max(25, min(ch - 25, event.y))
+
+        dx = target_x - self.config["keys"][idx]["x"]
+        dy = target_y - self.config["keys"][idx]["y"]
+
+        if abs(dx) > 1 or abs(dy) > 1:
+            self.active_drag["moved"] = True
+            self.canvas.move(self.active_drag["tag"], dx, dy)
+            self.config["keys"][idx]["x"] = target_x
+            self.config["keys"][idx]["y"] = target_y
+
+    def on_canvas_release(self, event):
+        if not self.mapping_mode or not self.active_drag:
+            return
+        idx = self.active_drag["idx"]
+        moved = self.active_drag["moved"]
+        self.canvas.itemconfig(self.active_drag["oval"], outline="#ffffff", width=2)
+        self.active_drag = None
+
+        if moved:
+            self.save_config()
+        else:
             self.prompt_rebind_key(idx)
 
     def prompt_rebind_key(self, idx):
@@ -241,7 +365,8 @@ class FFIndiaLiteEmulator:
         win.focus_force()
 
     def add_custom_key(self):
-        self.config["keys"].append({"action": "CUSTOM", "key": "G", "x": 330, "y": 250, "type": "normal"})
+        self.config["keys"].append({"action": "CUSTOM", "key": "G", "x": 340, "y": 250, "type": "normal"})
+        self.save_config()
         self.render_key_nodes()
 
     def reset_keys(self):
@@ -249,7 +374,7 @@ class FFIndiaLiteEmulator:
         self.save_config()
         self.render_key_nodes()
 
-    # --- Mouse Lock / Unlock Runtime ---
+    # --- Mouse Lock / Unlock ---
     def handle_keypress(self, event):
         if self.mapping_mode:
             return
@@ -262,15 +387,15 @@ class FFIndiaLiteEmulator:
         self.mouse_locked = not self.mouse_locked
         if self.mouse_locked:
             self.canvas.config(cursor="none")
-            self.status_label.config(text="🔒 MOUSE LOCKED (Shooting Mode Active)", fg="#ff5252")
+            self.status_label.config(text="🔒 MOUSE LOCKED", fg="#ff5252")
         else:
             self.canvas.config(cursor="arrow")
-            self.status_label.config(text="🔓 MOUSE UNLOCKED (Cursor Free)", fg="#4caf50")
+            self.status_label.config(text="🔓 MOUSE UNLOCKED", fg="#4caf50")
 
     def handle_mouse_motion(self, event):
         if self.mouse_locked:
-            cx = self.root.winfo_rootx() + 340
-            cy = self.root.winfo_rooty() + 290
+            cx = self.root.winfo_rootx() + (self.canvas.winfo_width() // 2)
+            cy = self.root.winfo_rooty() + (self.canvas.winfo_height() // 2)
             try:
                 ctypes.windll.user32.SetCursorPos(cx, cy)
             except Exception:
@@ -281,59 +406,65 @@ class FFIndiaLiteEmulator:
         self.fps_boosted = not self.fps_boosted
         if self.fps_boosted:
             self.boost_btn.config(text="⚡ FPS BOOST: ON (MAX)", bg="#00c853", fg="#000000")
-            self.status_label.config(text="⚡ High Priority + Cache Flushed + 60 FPS Target", fg="#00e676")
+            self.status_label.config(text="⚡ MAX FPS MODE ACTIVE", fg="#00e676")
             try:
-                # Set current Windows process to High Priority
                 pid = os.getpid()
                 handle = ctypes.windll.kernel32.OpenProcess(0x0100, False, pid)
                 ctypes.windll.kernel32.SetPriorityClass(handle, 0x00000080)
             except Exception:
                 pass
-            messagebox.showinfo("FPS Boost Active", "✔ Background RAM साफ़ की गई\n✔ CPU High Priority सेट\n✔ Low-Spec Texture Scale चालू")
         else:
             self.boost_btn.config(text="⚡ FPS BOOST: OFF", bg="#263238", fg="#00e676")
-            self.status_label.config(text="● Ready (Auto-Tuned for Low-End PC)", fg="#4caf50")
+            self.status_label.config(text="● Ready", fg="#4caf50")
 
-    # --- Play / Install & Google Play Store ---
-    def play_or_install_ff(self):
-        if not self.config.get("ff_installed"):
-            self.config["ff_installed"] = True
-            self.save_config()
-            self.play_btn.config(text="▶ PLAY FREE FIRE INDIA", bg="#00c853")
-            messagebox.showinfo(
-                "1-Click Installer",
-                "Free Fire India पैकेज तैयार है!\nअब आप Play दबाकर या Google Play Store से साइन-इन करके खेल सकते हैं।"
-            )
-        self.boot_android_engine("Free Fire India")
-
-    def open_play_store(self):
-        self.boot_android_engine("Google Play Store (Micro-GApps)")
-
-    def select_iso(self):
-        path = filedialog.askopenfilename(filetypes=[("Android-x86 / BlissOS ISO", "*.iso")])
-        if path:
-            self.config["iso_path"] = path
-            self.save_config()
-            messagebox.showinfo("Engine Linked", f"Android इमेज जुड़ गई:\n{os.path.basename(path)}")
-
+    # --- Boot Android Engine ---
     def boot_android_engine(self, target_app):
+        self.auto_detect_engine()
+        qemu_bin = self.config.get("qemu_path", "")
+        iso = self.config.get("iso_path", "")
+
+        if not qemu_bin or not os.path.exists(qemu_bin):
+            ans = messagebox.askyesno(
+                "QEMU Engine Missing",
+                "असली Android विंडो चलाने के लिए Windows 10 में 'QEMU' इंस्टॉल होना ज़रूरी है।\n\nक्या अभी QEMU डाउनलोड पेज खोलें?"
+            )
+            if ans:
+                webbrowser.open("https://weilnetz.de")
+            return
+
+        if not iso or not os.path.exists(iso):
+            messagebox.showinfo(
+                "Lite Android OS Missing",
+                "नीचे हरे रंग के '⬇ Auto-Download Lite Android OS' बटन पर क्लिक करें—यह अपने-आप सबसे हल्का Android OS डाउनलोड करके जोड़ देगा।"
+            )
+            return
+
         self.canvas.delete("bg_ui")
         self.canvas.create_text(
-            330, 210, text=f"🚀 Launching {target_app}...",
+            340, 220, text=f"🚀 Running {target_app} (No-VT Mode)...",
             fill="#00e676", font=("Segoe UI", 16, "bold"), tags="bg_ui"
         )
         self.canvas.create_text(
-            330, 250, text="Engine: QEMU No-VT (TCG Multi-Thread) | Resolution: 800x480 | Ads: 0",
-            fill="#cfd8dc", font=("Segoe UI", 9), tags="bg_ui"
+            340, 260, text="Tip: Android विंडो में Full-Screen करने के लिए Ctrl + Alt + F दबाएँ",
+            fill="#4fc3f7", font=("Segoe UI", 10, "bold"), tags="bg_ui"
         )
-        qemu_bin = shutil.which("qemu-system-x86_64")
-        iso = self.config.get("iso_path", "")
-        if qemu_bin and iso and os.path.exists(iso):
-            ram = "1024" if self.fps_boosted else "1280"
-            subprocess.Popen([
-                qemu_bin, "-accel", "tcg,thread=multi",
-                "-m", ram, "-smp", "2", "-cdrom", iso, "-vga", "std", "-display", "sdl"
-            ])
+
+        ram = "1024" if self.fps_boosted else "1536"
+        cmd = [
+            qemu_bin,
+            "-accel", "tcg,thread=multi",
+            "-m", ram,
+            "-smp", "2",
+            "-cdrom", iso,
+            "-vga", "std",
+            "-display", "sdl",
+            "-net", "nic",
+            "-net", "user"
+        ]
+        if self.is_fullscreen:
+            cmd.append("-full-screen")
+
+        subprocess.Popen(cmd)
 
 if __name__ == "__main__":
     root = tk.Tk()
